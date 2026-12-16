@@ -30,12 +30,14 @@ class ESPERNetEncoder(nn.Module):
         self.pre_projector = nn.Linear(input_dim + pitch_embed_dim + pos_embed_dim - 1, model_dim)
         self.main_encoder = nn.TransformerEncoder(nn.TransformerEncoderLayer(model_dim, 8, batch_first=True), num_layers=2)
         self.post_projector_voice = nn.Linear(model_dim, voice_dim * 2) # Multiplier 2 due to VAE prediction (mean + variance)
-        self.post_projector_phoneme = nn.Linear(model_dim, phoneme_dim * 2)
+        # Phoneme path outputs a mean only: it is vector-quantized (straight-through),
+        # so no Gaussian KL is applied to it.
+        self.post_projector_phoneme = nn.Linear(model_dim, phoneme_dim)
 
         self.codebook = nn.Embedding(codebook_size, phoneme_dim)
         nn.init.uniform_(self.codebook.weight, -1.0 / codebook_size, 1.0 / codebook_size)
 
-    def forward(self, x: torch.Tensor, sampling_factor: torch.Tensor, vq_balance: torch.Tensor, return_stats: bool = False):
+    def forward(self, x: torch.Tensor, sampling_factor: torch.Tensor, return_stats: bool = False):
         assert x.ndim == 3, f"Input must be 3D (batch, time, channels). Got {x.ndim}D instead."
         assert x.shape[2] == self.input_dim, f"Expected input to have {self.input_dim} channels, got {x.shape[2]} instead."
         assert x.shape[1] <= self.max_ctx_size, f"Input sequence exceeds max context size. Expected <={self.max_ctx_size}, got {x.shape[1]} tokens."
@@ -73,30 +75,44 @@ class ESPERNetEncoder(nn.Module):
         voice_features[:, :self.voice_mean_path_width] = features[:, :, :self.voice_mean_path_width].mean(dim=1)
         phoneme_features = features[:, :-1, :]
 
-        # project to twice the output size
+        # project to the output sizes
         voice_features = self.post_projector_voice(voice_features)
-        phoneme_features = self.post_projector_phoneme(phoneme_features)
+        phoneme_mean = self.post_projector_phoneme(phoneme_features)
         voice_mean, voice_scale_raw = voice_features.chunk(2, dim=-1)
-        phoneme_mean, phoneme_scale_raw = phoneme_features.chunk(2, dim=-1)
 
-        # perform vector quantization
+        # Remove the time-constant channel from the phoneme path. Anything that is constant
+        # over the whole utterance (speaker identity, style) cannot survive this centering and
+        # is therefore forced into the voice path, by construction rather than by loss tuning.
+        phoneme_mean = phoneme_mean - phoneme_mean.mean(dim=1, keepdim=True)
+
+        # vector quantization with straight-through estimator (no KL on this path)
         phoneme_flat = phoneme_mean.reshape(-1, self.phoneme_dim)
         distances = (phoneme_flat.unsqueeze(1) - self.codebook.weight.unsqueeze(0)).pow(2).sum(dim=2)
         indices = distances.argmin(dim=1)
         phoneme_quantized = self.codebook(indices).reshape(phoneme_mean.shape)
-        vq_loss = F.mse_loss(phoneme_quantized, phoneme_mean)
+        phoneme = phoneme_mean + (phoneme_quantized - phoneme_mean).detach()
+
+        # VQ auxiliary losses:
+        # - commitment pulls encoder outputs toward the chosen codebook entry (the codebook
+        #   itself receives gradients through the straight-through estimator above)
+        # - usage entropy is -H(usage); minimizing it pushes codebook usage toward uniform,
+        #   preventing collapse onto a single entry
+        vq_commitment = F.mse_loss(phoneme_mean, phoneme_quantized.detach())
+        usage = F.one_hot(indices, num_classes=self.codebook_size).to(phoneme_mean.dtype).mean(dim=0)
+        vq_entropy = (usage * torch.log(usage.clamp_min(1e-8))).sum()
 
         voice_std = F.softplus(voice_scale_raw) + 1e-6
-        phoneme_std = F.softplus(phoneme_scale_raw) + 1e-6
         voice_logvar = 2.0 * torch.log(voice_std)
-        phoneme_logvar = 2.0 * torch.log(phoneme_std)
         voice_sampled = voice_mean + voice_std * torch.randn_like(voice_mean) * sampling_factor[:, None]
-        phoneme_sampled = phoneme_mean + phoneme_std * torch.randn_like(phoneme_mean) * sampling_factor[:, None, None]
-
-        phoneme = phoneme_sampled * (torch.ones_like(vq_balance[:, None, None]) - vq_balance[:, None, None]) + phoneme_quantized * vq_balance[:, None, None]
 
         if return_stats:
-            return voice_sampled, pitch, phoneme, voice_mean, voice_logvar, phoneme_logvar, vq_loss
+            return voice_sampled, pitch, phoneme, {
+                "voice_mean": voice_mean,
+                "voice_logvar": voice_logvar,
+                "phoneme_mean": phoneme_mean,
+                "vq_commitment": vq_commitment,
+                "vq_entropy": vq_entropy,
+            }
         return voice_sampled, pitch, phoneme
 
     @staticmethod

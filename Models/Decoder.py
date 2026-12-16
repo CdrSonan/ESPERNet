@@ -20,16 +20,18 @@ class ESPERNetDecoder(nn.Module):
         self.max_ctx_size = max_ctx_size
         self.model_dim = model_dim
         self.voice_dim = voice_dim
+        # voice input is a distributional code: (mean, spread) over an enrollment set -> 2 * voice_dim
+        self.voice_code_dim = 2 * voice_dim
         self.phoneme_dim = phoneme_dim
-        self.pre_projector = nn.Linear(phoneme_dim + pitch_embed_dim + pos_embed_dim + voice_dim, model_dim)
+        self.pre_projector = nn.Linear(phoneme_dim + pitch_embed_dim + pos_embed_dim + self.voice_code_dim, model_dim)
         self.main_decoder = nn.TransformerEncoder(nn.TransformerEncoderLayer(model_dim, 8, batch_first=True), num_layers=4)
         self.post_projector = nn.Linear(model_dim, output_dim - 1)
 
     def forward(self, voice: torch.Tensor, pitch, phoneme):
-        assert voice.ndim == 2, f"Voice features must be 2D (batch, channels). Got {voice.ndim}D instead."
+        assert voice.ndim == 2, f"Voice code must be 2D (batch, channels). Got {voice.ndim}D instead."
         assert pitch.ndim == 2, f"Pitch features must be 2D (batch, time). Got {pitch.ndim}D instead."
         assert phoneme.ndim == 3, f"Phoneme features must be 3D (batch, time, channels). Got {phoneme.ndim}D instead."
-        assert voice.shape[1] == self.voice_dim, f"Expected voice features to have {self.voice_dim} channels, got {voice.shape[1]} instead."
+        assert voice.shape[1] == self.voice_code_dim, f"Expected voice code to have {self.voice_code_dim} channels (mean + spread), got {voice.shape[1]} instead."
         assert phoneme.shape[2] == self.phoneme_dim, f"Expected phoneme features to have {self.phoneme_dim} channels, got {phoneme.shape[2]} instead."
         assert voice.shape[0] == pitch.shape[0] == phoneme.shape[0],\
             f"Batch size mismatch between voice, pitch and phoneme features: Got {voice.shape[0]}, {pitch.shape[0]} and {phoneme.shape[0]}."
@@ -65,7 +67,7 @@ if __name__ == "__main__":
     print(f"Number of parameters: {params:,}")
     # test inference
     model.eval()
-    vo = torch.randn(1, 64)
+    vo = torch.randn(1, 128)
     pi = torch.randn(1, 1024)
     ph = torch.randn(1, 1024, 3)
     x = model(vo, pi, ph)
