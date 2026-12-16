@@ -8,7 +8,7 @@ import Models.Common as Common
 
 class ESPERNetClassifier(nn.Module):
     def __init__(self,
-                 input_dim:int=98, # pitch (1) + voiced (33) + unvoiced (257/4=64)
+                 input_dim:int=106, # pitch (1) + voiced (33) + unvoiced (257/4=64) + noise envelope (8)
                  n_voiced:int=33,
                  filter_counts:List[int]=[8, 16, 32, 64]
                  ):
@@ -56,6 +56,6 @@ if __name__ == "__main__":
     print(f"Number of parameters: {params:,}")
     # test inference
     model.eval()
-    data = torch.randn(4, 1024, 98)
+    data = torch.randn(4, 1024, 106)
     out = model(data)
     print(out.shape)

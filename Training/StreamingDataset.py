@@ -12,7 +12,7 @@ class EsperServerDataset(IterableDataset):
     Torch Dataset that fetches precomputed training samples from the C# ZeroMQ server.
 
     Protocol (REQ/REP):
-      - Must send:  "cfg <NVoiced> <NUnvoiced> <StepSize> <TempComp> <SpecComp> <Smoothing> <ExpectedPitch> <NAugs>" once
+      - Must send:  "cfg <NVoiced> <NUnvoiced> <StepSize> <TempComp> <SpecComp> <Smoothing> <ExpectedPitch> <NAugs> <NEnvelope>" once
       - Length:     send "length" -> server replies with files.Length as string
       - Sample:     send any other string -> server replies with concatenated bytes for
                     original + NAug augmentations
@@ -25,6 +25,7 @@ class EsperServerDataset(IterableDataset):
             step_size: int = 256,
             temp_comp: int = 1,
             spec_comp: int = 4,
+            n_envelope: int = 8,
             n_augs: int = 2,
             smoothing: float|str = 0.1,
             expected_pitch: float|str = "null",
@@ -40,6 +41,7 @@ class EsperServerDataset(IterableDataset):
         self.step_size = int(step_size)
         self.temp_comp = int(temp_comp)
         self.spec_comp = int(spec_comp)
+        self.n_envelope = int(n_envelope)
         self.n_augs = int(n_augs)
         if self.n_augs < 0:
             raise ValueError("n_augs must be >= 0.")
@@ -76,12 +78,13 @@ class EsperServerDataset(IterableDataset):
     def _validate_and_parse(self, data: bytes) -> torch.Tensor:
         arrays = deserialize_esper_audio_compressed_many(
             data,
-            12,
+            13,
             self.n_voiced,
             self.n_unvoiced,
             self.step_size,
             self.temp_comp,
-            self.spec_comp
+            self.spec_comp,
+            self.n_envelope
         )
         expected_batch_size = self.n_augs + 1
         if len(arrays) != expected_batch_size:
@@ -139,7 +142,7 @@ class EsperServerDataset(IterableDataset):
 
         cfg = (
             f"cfg {self.n_voiced} {self.n_unvoiced} {self.step_size} "
-            f"{self.temp_comp} {self.spec_comp} {self.smoothing} {self.expected_pitch} {self.n_augs}"
+            f"{self.temp_comp} {self.spec_comp} {self.smoothing} {self.expected_pitch} {self.n_augs} {self.n_envelope}"
         )
         reply = self._send_and_recv(cfg, is_meta=True)
         if reply != "config received":

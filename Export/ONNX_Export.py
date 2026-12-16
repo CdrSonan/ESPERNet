@@ -17,9 +17,9 @@ classifier.load_state_dict(torch.load("./ESPERNetClassifier-34000.pth", map_loca
 encoder_path = Path("./ESPERNetEncoder-34000.onnx")
 decoder_path = Path("./ESPERNetDecoder-34000.onnx")
 classifier_path = Path("./ESPERNetClassifier-34000.onnx")
-encoder_input = (torch.randn(1, 1024, 98), torch.tensor([1.0,]))
+encoder_input = (torch.randn(1, 1024, 106), torch.tensor([1.0,]))
 decoder_input = (torch.randn(1, 128), torch.randn(1, 1024), torch.randn(1, 1024, 3))
-classifier_input = (torch.randn(1, 1024, 98),)
+classifier_input = (torch.randn(1, 1024, 106),)
 
 batch_size = torch.export.Dim("batch_size")
 seq_len = torch.export.Dim("seq_len")

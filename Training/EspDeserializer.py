@@ -10,6 +10,7 @@ def _read_compressed_blob(
         expected_step_size: int,
         expected_temp_comp: int,
         expected_spec_comp: int,
+        expected_n_envelope: int,
 ) -> tuple[np.ndarray, int]:
     pos = start_pos
 
@@ -21,8 +22,9 @@ def _read_compressed_blob(
     need(4)
     file_standard = int(np.frombuffer(mv[pos:pos + 4], dtype="<u4", count=1)[0])
     pos += 4
-    if file_standard != expected_file_standard:
-        raise ValueError(f"Unexpected fileStandard: got {file_standard}, expected {expected_file_standard}.")
+    # File standard 13 adds the noise envelope block; 12 predates it and is still readable.
+    if file_standard not in (12, 13) or file_standard > expected_file_standard:
+        raise ValueError(f"Unexpected fileStandard: got {file_standard}, expected {expected_file_standard} (12 and 13 supported).")
 
     need(1)
     is_compressed = bool(np.frombuffer(mv[pos:pos + 1], dtype=np.uint8, count=1)[0])
@@ -60,6 +62,15 @@ def _read_compressed_blob(
     if spec_comp != expected_spec_comp:
         raise ValueError(f"Unexpected temporal compression: got {spec_comp}, expected {expected_spec_comp}.")
 
+    if file_standard >= 13:
+        need(2)
+        n_envelope = int(np.frombuffer(mv[pos:pos + 2], dtype="<u2", count=1)[0])
+        pos += 2
+    else:
+        n_envelope = 0
+    if n_envelope != expected_n_envelope:
+        raise ValueError(f"Unexpected nEnvelope: got {n_envelope}, expected {expected_n_envelope}.")
+
     need(4)
     length = int(np.frombuffer(mv[pos:pos + 4], dtype="<i4", count=1)[0])
     pos += 4
@@ -73,7 +84,7 @@ def _read_compressed_blob(
     if compressed_length != expected:
         raise ValueError(f"Unexpected temporal compression: got {compressed_length}, expected {expected}.")
 
-    expected_frame_size = 1 + n_voiced + int(n_unvoiced / spec_comp)
+    expected_frame_size = 1 + n_voiced + int(n_unvoiced / spec_comp) + n_envelope
     floats_count = compressed_length * expected_frame_size
     data_bytes = floats_count * 4
     need(data_bytes)
@@ -91,12 +102,13 @@ def deserialize_esper_audio_compressed(
         expected_step_size: int,
         expected_temp_comp: int,
         expected_spec_comp: int,
+        expected_n_envelope: int,
 ) -> np.ndarray:
     """
     Deserialize a *compressed* ESPERAudio byte blob produced by:
-      Serialize(EsperAudio audio) in LibESPER-V2.Serialization
+      Serialize(CompressedEsperAudio audio) in LibESPER-V2.Serialization
 
-    Layout (little-endian):
+    Layout (little-endian), file standard 13:
       uint32  fileStandard
       bool    isCompressed
       uint16  nVoiced
@@ -104,9 +116,12 @@ def deserialize_esper_audio_compressed(
       int32   stepSize
       int32   temporalCompression
       int32   spectralCompression
+      uint16  nEnvelope                 (file standard 13 only; absent in 12, where it is 0)
       int32   length
       int32   compressedLength
       float32[compressedLength * frameSize]  row-major frame data
+
+    frameSize = 1 (pitch) + nVoiced + nUnvoiced / spectralCompression + nEnvelope
 
     Returns
     -------
@@ -124,7 +139,8 @@ def deserialize_esper_audio_compressed(
         expected_n_unvoiced,
         expected_step_size,
         expected_temp_comp,
-        expected_spec_comp
+        expected_spec_comp,
+        expected_n_envelope
     )
     if end_pos != len(data):
         raise ValueError(f"Extra trailing bytes: {len(data) - end_pos} bytes remain after reading frames.")
@@ -139,6 +155,7 @@ def deserialize_esper_audio_compressed_many(
         expected_step_size: int,
         expected_temp_comp: int,
         expected_spec_comp: int,
+        expected_n_envelope: int,
 ) -> list[np.ndarray]:
     if not isinstance(data, (bytes, bytearray, memoryview)):
         raise TypeError("blob must be bytes-like.")
@@ -155,7 +172,8 @@ def deserialize_esper_audio_compressed_many(
             expected_n_unvoiced,
             expected_step_size,
             expected_temp_comp,
-            expected_spec_comp
+            expected_spec_comp,
+            expected_n_envelope
         )
         arrays.append(array)
     if not arrays:

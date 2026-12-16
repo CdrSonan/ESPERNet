@@ -6,7 +6,7 @@ import Models.Common as Common
 
 class ESPERNetEncoder(nn.Module):
     def __init__(self,
-                 input_dim:int=98, # pitch (1) + voiced (33) + unvoiced (257/4=64)
+                 input_dim:int=106, # pitch (1) + voiced (33) + unvoiced (257/4=64) + noise envelope (8)
                  pitch_embed_dim: int=8,
                  pos_embed_dim: int=8,
                  max_ctx_size: int=4096,
@@ -48,7 +48,7 @@ class ESPERNetEncoder(nn.Module):
         seq_len = x.shape[1]
 
         # Construct features tensor:
-        # - spectral features (voiced and unvoiced power spectra;
+        # - spectral features (voiced and unvoiced power spectra plus the noise envelope;
         #   phases are not included since we are processing compressed ESPERAudio)
         # - sinusoidal pitch embedding
         # - sinusoidal position embedding
@@ -144,6 +144,6 @@ if __name__ == "__main__":
     print(f"Number of parameters: {params:,}")
     # test inference
     model.eval()
-    data = torch.randn(4, 1024, 98)
+    data = torch.randn(4, 1024, 106)
     u, v, w = model(data, torch.ones(4, device=data.device))
     print(u.shape, v.shape, w.shape)

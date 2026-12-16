@@ -116,7 +116,7 @@ if __name__ == "__main__":
     classifier_optimizer = torch.optim.Adam(classifier.parameters())
     loss_module = ESPERNetLoss(phoneme_dim=encoder.phoneme_dim, voice_dim=encoder.voice_dim)
     scaffold = ESPERNetTrainingScaffold(encoder, decoder, classifier, encoder_optimizer, decoder_optimizer, classifier_optimizer, loss_module)
-    batch = torch.randn(4, 256, 98)
+    batch = torch.randn(4, 256, 106)
     loss_stats = scaffold.train_step(batch)
     print(loss_stats)
     print("Training done!")

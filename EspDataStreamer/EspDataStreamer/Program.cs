@@ -168,14 +168,24 @@ internal sealed class SampleBuffer : IDisposable
     {
         // Check for cached .esp file
         var cacheFilename = Path.ChangeExtension(filename, ".esp");
-        EsperAudio esperAudio;
-        
+        EsperAudio? esperAudio = null;
+
         if (File.Exists(cacheFilename))
         {
             Console.WriteLine($"Loading cached {cacheFilename}");
-            esperAudio = Serialization.Deserialize(File.ReadAllBytes(cacheFilename));
+            var cached = Serialization.Deserialize(File.ReadAllBytes(cacheFilename));
+            if (cached.Config.NEnvelope == config.NEnvelope)
+            {
+                esperAudio = cached;
+            }
+            else
+            {
+                // Caches written before the noise-envelope format change (file standard 12)
+                // deserialize with NEnvelope = 0 and must not be reused.
+                Console.WriteLine($"Cached {cacheFilename} has NEnvelope={cached.Config.NEnvelope}, expected {config.NEnvelope}; recomputing.");
+            }
         }
-        else
+        if (esperAudio == null)
         {
             Console.WriteLine($"Reading {filename}");
             using var reader = new Mp3FileReader(filename);
@@ -190,7 +200,7 @@ internal sealed class SampleBuffer : IDisposable
             var resampFactor = 48000d / sampleRate;
             var resampled = Vector<double>.Build.Dense((int)(sampleCount * resampFactor), i => interpolator.Interpolate(i / 48000d));
 
-            var sampleConfig = new EsperAudioConfig((ushort)config.NVoiced, (ushort)config.NUnvoiced, config.StepSize);
+            var sampleConfig = new EsperAudioConfig((ushort)config.NVoiced, (ushort)config.NUnvoiced, config.StepSize, (ushort)config.NEnvelope);
             var forwardConfig = new EsperForwardConfig
             {
                 PitchOscillatorDamping = config.Smoothing,
@@ -357,6 +367,7 @@ public class Config
     public readonly float? Smoothing;
     public readonly float? ExpectedPitch;
     public readonly int NAugs;
+    public readonly int NEnvelope;
 
     public Config(string[] args)
     {
@@ -368,9 +379,15 @@ public class Config
         Smoothing = args[6] == "null" ? null : float.Parse(args[6]);
         ExpectedPitch = args[7] == "null" ? null : float.Parse(args[7]);
         NAugs = int.Parse(args[8]);
+        // Optional trailing argument; defaults to an 8-point noise envelope.
+        NEnvelope = args.Length > 9 ? int.Parse(args[9]) : 8;
         if (NAugs < 0)
         {
             throw new ArgumentOutOfRangeException(nameof(NAugs), "NAugs must be >= 0.");
+        }
+        if (NEnvelope < 0)
+        {
+            throw new ArgumentOutOfRangeException(nameof(NEnvelope), "NEnvelope must be >= 0.");
         }
     }
 }
