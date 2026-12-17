@@ -104,7 +104,6 @@ class ESPERNetEncoder(nn.Module):
         voice_std = F.softplus(voice_scale_raw) + 1e-6
         voice_logvar = 2.0 * torch.log(voice_std)
         voice_sampled = voice_mean + voice_std * torch.randn_like(voice_mean) * sampling_factor[:, None]
-
         if return_stats:
             return voice_sampled, pitch, phoneme, {
                 "voice_mean": voice_mean,
@@ -113,7 +112,8 @@ class ESPERNetEncoder(nn.Module):
                 "vq_commitment": vq_commitment,
                 "vq_entropy": vq_entropy,
             }
-        return voice_sampled, pitch, phoneme
+        voice_code = torch.cat([voice_mean, voice_logvar], dim=1)
+        return voice_code, pitch, phoneme
 
     @staticmethod
     def attn_mask(seq_len: int, win_size: int = 7, device: torch.device = torch.device("cpu")):
