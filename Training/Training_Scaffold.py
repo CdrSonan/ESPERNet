@@ -61,7 +61,7 @@ class ESPERNetTrainingScaffold:
 
     def train_step(self, batch: torch.Tensor, voice_k: int | None = None, voice_code: torch.Tensor | None = None):
         batch_size = batch.shape[0]
-        _, pitch, phoneme, enc_stats = self.encoder(
+        _, phoneme, enc_stats = self.encoder(
             batch,
             torch.ones(batch_size, device=batch.device),
             return_stats=True,
@@ -71,7 +71,7 @@ class ESPERNetTrainingScaffold:
             voice_code = self._aggregate_voice_code(enc_stats["voice_mean"], voice_k)
         voice_input = voice_code.unsqueeze(0).expand(batch_size, -1)
 
-        decoded = self.decoder(voice_input, pitch, phoneme)
+        decoded = self.decoder(voice_input, phoneme)
 
         vae_loss_total, stats = self.loss(
             enc_stats["voice_mean"],
