@@ -14,7 +14,9 @@ class ESPERNetEncoder(nn.Module):
                  voice_dim: int=64,
                  phoneme_dim: int=3,
                  voice_mean_path_width: int=16,
-                 codebook_size: int = 32
+                 codebook_size: int = 32,
+                 entropy_temperature: float = 1.0,
+                 usage_ema_momentum: float = 0.95
                  ):
         super().__init__()
         self.input_dim = input_dim
@@ -26,6 +28,8 @@ class ESPERNetEncoder(nn.Module):
         self.phoneme_dim = phoneme_dim
         self.voice_mean_path_width = voice_mean_path_width
         self.codebook_size = codebook_size
+        self.entropy_temperature = entropy_temperature
+        self.usage_ema_momentum = usage_ema_momentum
         self.cls_token = nn.Parameter(torch.randn(1, 1, model_dim))
         # learnable MASK token for BERT-style phoneme masking in the training scaffold;
         # lives here so the encoder optimizer trains it
@@ -39,6 +43,15 @@ class ESPERNetEncoder(nn.Module):
 
         self.codebook = nn.Embedding(codebook_size, phoneme_dim)
         nn.init.uniform_(self.codebook.weight, -1.0 / codebook_size, 1.0 / codebook_size)
+        # Hard usage counts since the last reset; drives dead-code reseeding.
+        # persistent=False keeps old checkpoints loadable (strict load_state_dict)
+        # and keeps the counter out of state_dicts; it restarts at zero on load.
+        self.register_buffer("usage_counts", torch.zeros(codebook_size), persistent=False)
+        # EMA of the soft assignment histogram across training steps; estimates
+        # dataset-level codebook usage (each batch is a single utterance, so
+        # per-batch histograms are per-utterance statistics). Initialized
+        # uniform; same persistence rationale as usage_counts.
+        self.register_buffer("ema_usage", torch.full((codebook_size,), 1.0 / codebook_size), persistent=False)
 
     def forward(self, x: torch.Tensor, return_stats: bool = False):
         assert x.ndim == 3, f"Input must be 3D (batch, time, channels). Got {x.ndim}D instead."
@@ -93,14 +106,45 @@ class ESPERNetEncoder(nn.Module):
         phoneme_quantized = self.codebook(indices).reshape(phoneme_mean.shape)
         phoneme = phoneme_mean + (phoneme_quantized - phoneme_mean).detach()
 
-        # VQ auxiliary losses:
-        # - commitment pulls encoder outputs toward the chosen codebook entry (the codebook
-        #   itself receives gradients through the straight-through estimator above)
-        # - usage entropy is -H(usage); minimizing it pushes codebook usage toward uniform,
-        #   preventing collapse onto a single entry
-        vq_commitment = F.mse_loss(phoneme_mean, phoneme_quantized.detach())
-        usage = F.one_hot(indices, num_classes=self.codebook_size).to(phoneme_mean.dtype).mean(dim=0)
-        vq_entropy = (usage * torch.log(usage.clamp_min(1e-8))).sum()
+        # Track hard usage counts for dead-code reseeding (training-mode forwards
+        # only, so eval-mode inference and ONNX export are unaffected).
+        if self.training:
+            with torch.no_grad():
+                self.usage_counts += torch.bincount(indices, minlength=self.codebook_size).to(self.usage_counts.dtype)
+
+        # VQ auxiliary losses, computed only when training or when stats are
+        # requested (plain inference/export forwards skip them):
+        # - commitment pulls encoder outputs toward the chosen codebook entry
+        # - codebook loss pulls the chosen entries toward the encoder outputs;
+        #   without it the codebook receives no gradient (the straight-through
+        #   estimator detaches it) and stays frozen at its initialization
+        # - usage entropy is -H(usage) over SOFT assignments (softmax of
+        #   -distance / temperature), smoothed by an EMA across training steps.
+        #   Each batch is a single utterance, so a per-batch histogram is a
+        #   per-utterance statistic; the EMA estimates dataset-level usage.
+        #   The hard one-hot histogram is non-differentiable and cannot train
+        #   anything. Minimizing -H pushes dataset-level usage toward uniform.
+        vq_commitment = vq_codebook = vq_entropy = None
+        if self.training or return_stats:
+            vq_commitment = F.mse_loss(phoneme_mean, phoneme_quantized.detach())
+            vq_codebook = F.mse_loss(phoneme_quantized, phoneme_mean.detach())
+            soft_assign = F.softmax(-distances / self.entropy_temperature, dim=1)
+            batch_usage = soft_assign.mean(dim=0)
+            if self.training:
+                # Differentiable blend for the loss: the running EMA provides
+                # cross-utterance context (detached), the current batch provides
+                # the gradient path. The buffer then absorbs the current batch,
+                # so the logged distribution is the one the loss just saw.
+                ema_context = self.ema_usage.detach().clone()
+                usage = (self.usage_ema_momentum * ema_context
+                         + (1 - self.usage_ema_momentum) * batch_usage)
+                with torch.no_grad():
+                    self.ema_usage.mul_(self.usage_ema_momentum).add_(
+                        batch_usage.detach(), alpha=1 - self.usage_ema_momentum)
+            else:
+                # Eval-mode reading of the running distribution (no update).
+                usage = self.ema_usage
+            vq_entropy = (usage * torch.log(usage.clamp_min(1e-8))).sum()
 
         voice_std = F.softplus(voice_scale_raw) + 1e-6
         voice_logvar = 2.0 * torch.log(voice_std)
@@ -114,9 +158,37 @@ class ESPERNetEncoder(nn.Module):
                 "voice_logvar": voice_logvar,
                 "phoneme_mean": phoneme_mean,
                 "vq_commitment": vq_commitment,
+                "vq_codebook": vq_codebook,
                 "vq_entropy": vq_entropy,
+                "ema_usage": self.ema_usage,
             }
         return voice_code, phoneme
+
+    @torch.no_grad()
+    def reseed_dead_codes(self, x: torch.Tensor, min_count: int = 0) -> int:
+        """
+        Reseed codebook entries whose usage count since the last reset is <= min_count
+        to the encoder outputs farthest from all current entries (greedy coverage of
+        under-served regions), then reset the counts. Returns the number of reseeded
+        entries. Call periodically during training with a recent batch; this extends
+        the k-means initialization into an ongoing process.
+        """
+        was_training = self.training
+        self.eval()
+        _, _, stats = self.forward(x, return_stats=True)
+        if was_training:
+            self.train()
+        phoneme_flat = stats["phoneme_mean"].reshape(-1, self.phoneme_dim)
+        distances = (phoneme_flat.unsqueeze(1) - self.codebook.weight.unsqueeze(0)).pow(2).sum(dim=2)
+        min_dist = distances.min(dim=1).values
+        dead = (self.usage_counts <= min_count).nonzero(as_tuple=True)[0]
+        n = min(dead.numel(), phoneme_flat.shape[0])
+        if n == 0:
+            return 0
+        farthest = min_dist.topk(n).indices
+        self.codebook.weight[dead[:n]] = phoneme_flat[farthest]
+        self.usage_counts.zero_()
+        return n
 
     @staticmethod
     def attn_mask(seq_len: int, win_size: int = 7, device: torch.device = torch.device("cpu")):

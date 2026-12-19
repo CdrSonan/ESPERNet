@@ -16,7 +16,8 @@ class ESPERNetTrainingScaffold:
                  classifier_optimizer: torch.optim.Optimizer,
                  loss: ESPERNetLoss,
                  gan_weight: float = 0.5,
-                 mask_phoneme_prob: float = 0.15):
+                 mask_phoneme_prob: float = 0.15,
+                 max_grad_norm: float = 5.0):
 
         self.encoder = encoder
         self.decoder = decoder
@@ -30,6 +31,13 @@ class ESPERNetTrainingScaffold:
         # in train_step); the main stage never masks. Export calls the decoder
         # directly and is unaffected.
         self.mask_phoneme_prob = mask_phoneme_prob
+        # Gradient clipping applied per module before each optimizer step.
+        # Set to float("inf") to disable clipping while still logging the norms.
+        self.max_grad_norm = max_grad_norm
+
+    def _clip_grads(self, module: torch.nn.Module) -> float:
+        """Clip one module's gradient norm; returns the pre-clip total norm for logging."""
+        return float(torch.nn.utils.clip_grad_norm_(module.parameters(), self.max_grad_norm))
 
     @torch.no_grad()
     def encode_voice_code(self, batch: torch.Tensor) -> torch.Tensor:
@@ -140,13 +148,20 @@ class ESPERNetTrainingScaffold:
             decoded,
             batch,
             enc_stats["vq_commitment"],
+            enc_stats["vq_codebook"],
             enc_stats["vq_entropy"],
             rec_mask=rec_mask,
         )
 
+        # Dataset-level codebook usage (EMA across steps) for monitoring.
+        stats["usage_min"] = float(enc_stats["ema_usage"].min())
+        stats["usage_max"] = float(enc_stats["ema_usage"].max())
+
         if mlm:
             # MLM pre-training stage: no adversarial loss, classifier untouched
             vae_loss_total.backward()
+            stats["gn_enc"] = self._clip_grads(self.encoder)
+            stats["gn_dec"] = self._clip_grads(self.decoder)
             self.encoder_optimizer.step()
             self.decoder_optimizer.step()
             self.encoder_optimizer.zero_grad()
@@ -158,6 +173,8 @@ class ESPERNetTrainingScaffold:
 
         (vae_loss_total + self.gan_weight * gan_loss_decoder).backward()
 
+        stats["gn_enc"] = self._clip_grads(self.encoder)
+        stats["gn_dec"] = self._clip_grads(self.decoder)
         self.encoder_optimizer.step()
         self.decoder_optimizer.step()
         self.encoder_optimizer.zero_grad()
@@ -168,6 +185,7 @@ class ESPERNetTrainingScaffold:
         score_fake = self.classifier(decoded.detach())
         gan_loss_classifier = torch.square(score_real).mean() + torch.square(score_fake - 1).mean()
         gan_loss_classifier.backward()
+        stats["gn_cls"] = self._clip_grads(self.classifier)
         self.classifier_optimizer.step()
 
         self.classifier_optimizer.zero_grad()
@@ -190,4 +208,12 @@ if __name__ == "__main__":
     batch = torch.randn(4, 256, 106)
     print("MLM stage:", scaffold.train_step(batch, mlm=True))
     print("Main stage:", scaffold.train_step(batch))
+    # Gradient-path checks: the VQ entropy and codebook terms must be differentiable
+    # and reach the codebook (both were detached no-ops before this change).
+    _, _, enc_stats = encoder(batch, return_stats=True)
+    print("vq_entropy requires_grad:", enc_stats["vq_entropy"].requires_grad)
+    print("vq_codebook requires_grad:", enc_stats["vq_codebook"].requires_grad)
+    (enc_stats["vq_commitment"] + enc_stats["vq_codebook"] + enc_stats["vq_entropy"]).backward()
+    print("codebook grad present:", encoder.codebook.weight.grad is not None)
+    print("reseeded dead entries:", encoder.reseed_dead_codes(batch))
     print("Training done!")
