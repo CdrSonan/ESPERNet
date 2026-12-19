@@ -208,3 +208,7 @@ __marimo__/
 
 # JetBrains IDEs
 /.idea/
+/EspDataStreamer/EspDataStreamer/bin/
+/EspDataStreamer/EspDataStreamer/obj/
+/Weights/
+/EspDataStreamer/.idea/
