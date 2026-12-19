@@ -28,7 +28,7 @@ scaffold = ESPERNetTrainingScaffold(encoder,
                                     classifier_optimizer,
                                     loss_module)
 
-dataset = EsperServerDataset(address="tcp://192.168.1.116:5555")
+dataset = EsperServerDataset(address="tcp://192.168.1.100:5555")
 length = len(dataset)
 length_calibrate = min(1000, length)
 

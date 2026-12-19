@@ -33,7 +33,7 @@ class ESPERNetDecoder(nn.Module):
         assert phoneme.shape[2] == self.phoneme_dim, f"Expected phoneme features to have {self.phoneme_dim} channels, got {phoneme.shape[2]} instead."
         assert voice_code.shape[0] == phoneme.shape[0], f"Batch size mismatch between voice and phoneme features: Got {voice_code.shape[0]} and {phoneme.shape[0]}."
         assert voice_code.device == phoneme.device, f"Expected voice and phoneme features to be on the same device: Got {voice_code.device} and {phoneme.device}"
-        assert phoneme.shape[1] + 1 <= self.max_ctx_size, f"Input sequence exceeds max context size. Expected <={self.max_ctx_size - 1}, got {phoneme.shape[1]} tokens (plus one voice token)."
+        assert phoneme.shape[1] <= self.max_ctx_size, f"Input sequence exceeds max context size. Expected <={self.max_ctx_size}, got {phoneme.shape[1]} tokens."
 
         batch_size = phoneme.shape[0]
         seq_len = phoneme.shape[1]
