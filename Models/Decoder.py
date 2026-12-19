@@ -21,7 +21,8 @@ class ESPERNetDecoder(nn.Module):
         # voice input is a distributional code: (mean, spread) over an enrollment set -> 2 * voice_dim
         self.voice_code_dim = 2 * voice_dim
         self.phoneme_dim = phoneme_dim
-        self.pre_projector = nn.Linear(phoneme_dim + pos_embed_dim + self.voice_code_dim, model_dim)
+        self.pre_projector = nn.Linear(phoneme_dim + pos_embed_dim, model_dim)
+        self.voice_projector = nn.Linear(self.voice_code_dim, model_dim)
         self.main_decoder = nn.TransformerEncoder(nn.TransformerEncoderLayer(model_dim, 8, batch_first=True), num_layers=4)
         self.post_projector = nn.Linear(model_dim, output_dim - 1)
 
@@ -32,23 +33,25 @@ class ESPERNetDecoder(nn.Module):
         assert phoneme.shape[2] == self.phoneme_dim, f"Expected phoneme features to have {self.phoneme_dim} channels, got {phoneme.shape[2]} instead."
         assert voice_code.shape[0] == phoneme.shape[0], f"Batch size mismatch between voice and phoneme features: Got {voice_code.shape[0]} and {phoneme.shape[0]}."
         assert voice_code.device == phoneme.device, f"Expected voice and phoneme features to be on the same device: Got {voice_code.device} and {phoneme.device}"
-        assert phoneme.shape[1] <= self.max_ctx_size, f"Input sequence exceeds max context size. Expected <={self.max_ctx_size}, got {phoneme.shape[1]} tokens."
+        assert phoneme.shape[1] + 1 <= self.max_ctx_size, f"Input sequence exceeds max context size. Expected <={self.max_ctx_size - 1}, got {phoneme.shape[1]} tokens (plus one voice token)."
 
         batch_size = phoneme.shape[0]
         seq_len = phoneme.shape[1]
+        # the voice code is appended as an extra token, so the sequence grows by one
         pos_embedding = Common.position_embedding(batch_size, seq_len, self.max_ctx_size, self.pos_embed_dim)
         pos_embedding = pos_embedding.to(phoneme.device)
-        voice = voice_code.unsqueeze(1).repeat(1, seq_len, 1)
-        features = torch.cat([phoneme, pos_embedding, voice], dim=2)
+        features = torch.cat([phoneme, pos_embedding], dim=2)
         features = self.pre_projector(features)
-        
+        voice_token = self.voice_projector(voice_code.unsqueeze(1))
+        features = torch.cat([features, voice_token], dim=1)
+
         # Create causal mask for autoregressive decoding
-        #causal_mask = torch.triu(torch.ones(seq_len, seq_len, dtype=torch.bool, device=features.device), diagonal=1)
+        #causal_mask = torch.triu(torch.ones(seq_len + 1, seq_len + 1, dtype=torch.bool, device=features.device), diagonal=1)
         #features = self.main_decoder(features, mask=causal_mask)
         features = self.main_decoder(features)
-        output = self.post_projector(features)
+        output = self.post_projector(features[:, :-1, :])
         output = torch.cat([torch.zeros_like(output[:, :, 0, None]), output], dim=2)
-        return output
+        return output, features[:, -1, :]
 
 if __name__ == "__main__":
     model = ESPERNetDecoder()
@@ -62,5 +65,5 @@ if __name__ == "__main__":
     model.eval()
     vo = torch.randn(1, 128)
     ph = torch.randn(1, 1024, 3)
-    x = model(vo, ph)
-    print(x.shape)
+    x, v = model(vo, ph)
+    print(x.shape, v.shape)

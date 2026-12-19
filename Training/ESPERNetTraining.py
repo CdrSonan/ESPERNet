@@ -1,4 +1,5 @@
 import torch
+from itertools import islice
 from tqdm import tqdm
 from sklearn.cluster import KMeans
 
@@ -46,11 +47,7 @@ phoneme_samples = None
 with torch.no_grad():
     for i, sample in enumerate(tqdm(dataset, total=length_calibrate)):
         batch = sample.to(device)
-        _, _, _, enc_stats = encoder(
-            batch,
-            torch.ones(batch.shape[0], device=batch.device),
-            return_stats=True,
-        )
+        _, _, enc_stats = encoder(batch, return_stats=True)
         phoneme_flat = enc_stats["phoneme_mean"].detach().to(torch.device("cpu")).reshape(-1, encoder.phoneme_dim)
         if phoneme_samples is None:
             phoneme_samples = phoneme_flat
@@ -63,17 +60,27 @@ kmeans.fit(phoneme_samples.numpy())
 print(kmeans.cluster_centers_)
 encoder.codebook.weight.data = torch.from_numpy(kmeans.cluster_centers_).float().to(device)
 
-# Phase 2: train. Single phase, constant hyperparameters: the phoneme path is pure VQ
-# (no KL to anneal) and the voice path carries the only KL. The scaffold draws a random
-# enrollment size K per step for the distributional voice code.
+# Phase 2: two-stage training. The phoneme path is pure VQ (no KL to anneal) and the
+# voice path carries the only KL. The scaffold draws a random enrollment size K per
+# step for the distributional voice code. The dataset is an infinite stream, so each
+# stage is bounded by an explicit step count:
+# - Stage 1 "MLM pre-training": BERT-style masking on, reconstruction loss only on
+#   masked positions, adversarial loss disabled.
+# - Stage 2 "main training": masking off, the entire sequence contributes to the
+#   loss, adversarial loss enabled.
+mlm_steps = length
+main_steps = length
+
 counter = 0
-for i, sample in enumerate(tqdm(dataset, total=length)):
-    batch = sample.to(device)
-    loss_stats = scaffold.train_step(batch)
-    counter += 1
-    if counter % 50 == 0:
-        print(loss_stats)
-    if counter % 5000 == 0:
-        save_checkpoint(counter)
+for stage, num_steps, mlm in [("MLM pre-training", mlm_steps, True), ("main training", main_steps, False)]:
+    print(f"Starting stage: {stage} ({num_steps} steps)")
+    for sample in tqdm(islice(dataset, num_steps), total=num_steps):
+        batch = sample.to(device)
+        loss_stats = scaffold.train_step(batch, mlm=mlm)
+        counter += 1
+        if counter % 50 == 0:
+            print(loss_stats)
+        if counter % 5000 == 0:
+            save_checkpoint(counter)
 
 save_checkpoint(counter)

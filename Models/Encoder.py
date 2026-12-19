@@ -27,6 +27,9 @@ class ESPERNetEncoder(nn.Module):
         self.voice_mean_path_width = voice_mean_path_width
         self.codebook_size = codebook_size
         self.cls_token = nn.Parameter(torch.randn(1, 1, model_dim))
+        # learnable MASK token for BERT-style phoneme masking in the training scaffold;
+        # lives here so the encoder optimizer trains it
+        self.mask_token = nn.Parameter(torch.randn(1, 1, phoneme_dim) * 0.02)
         self.pre_projector = nn.Linear(input_dim + pitch_embed_dim + pos_embed_dim - 1, model_dim)
         self.main_encoder = nn.TransformerEncoder(nn.TransformerEncoderLayer(model_dim, 8, batch_first=True), num_layers=2)
         self.post_projector_voice = nn.Linear(model_dim, voice_dim * 2) # Multiplier 2 due to VAE prediction (mean + variance)
@@ -37,12 +40,10 @@ class ESPERNetEncoder(nn.Module):
         self.codebook = nn.Embedding(codebook_size, phoneme_dim)
         nn.init.uniform_(self.codebook.weight, -1.0 / codebook_size, 1.0 / codebook_size)
 
-    def forward(self, x: torch.Tensor, sampling_factor: torch.Tensor, return_stats: bool = False):
+    def forward(self, x: torch.Tensor, return_stats: bool = False):
         assert x.ndim == 3, f"Input must be 3D (batch, time, channels). Got {x.ndim}D instead."
         assert x.shape[2] == self.input_dim, f"Expected input to have {self.input_dim} channels, got {x.shape[2]} instead."
         assert x.shape[1] <= self.max_ctx_size, f"Input sequence exceeds max context size. Expected <={self.max_ctx_size}, got {x.shape[1]} tokens."
-        assert sampling_factor.ndim == 1, f"Sampling factor must be 1D (batch). Got {sampling_factor.ndim}D instead."
-        assert sampling_factor.shape[0] == x.shape[0], f"Batch size mismatch between input and sampling factor: Got {x.shape[0]} and {sampling_factor.shape[0]}."
 
         batch_size = x.shape[0]
         seq_len = x.shape[1]
@@ -103,16 +104,17 @@ class ESPERNetEncoder(nn.Module):
 
         voice_std = F.softplus(voice_scale_raw) + 1e-6
         voice_logvar = 2.0 * torch.log(voice_std)
-        voice_sampled = voice_mean + voice_std * torch.randn_like(voice_mean) * sampling_factor[:, None]
+        voice_code = torch.cat([voice_mean, voice_logvar], dim=1)
+        # VAE sampling is deliberately not done inside the model; if it is ever
+        # needed it belongs outside the model definition (e.g. in the scaffold).
         if return_stats:
-            return voice_sampled, phoneme, {
+            return voice_code, phoneme, {
                 "voice_mean": voice_mean,
                 "voice_logvar": voice_logvar,
                 "phoneme_mean": phoneme_mean,
                 "vq_commitment": vq_commitment,
                 "vq_entropy": vq_entropy,
             }
-        voice_code = torch.cat([voice_mean, voice_logvar], dim=1)
         return voice_code, phoneme
 
     @staticmethod
@@ -145,5 +147,5 @@ if __name__ == "__main__":
     # test inference
     model.eval()
     data = torch.randn(4, 1024, 106)
-    u, v = model(data, torch.ones(4, device=data.device))
+    u, v = model(data)
     print(u.shape, v.shape)

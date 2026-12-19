@@ -24,6 +24,13 @@ class ESPERNetClassifier(nn.Module):
             ]
         )
         self.projector = nn.Linear(self.dims[-1], 1)
+        # Workaround for a known PyTorch ONNX exporter bug: with a dynamic sequence
+        # length the exporter auto-generates an overflow guard of the form
+        # "seq_len <= maxint / N" (N = feature channels * final filter count, the
+        # largest per-time-step tensor size in the CNN) which its own guard reader
+        # cannot parse (it only supports "=="). Asserting the bound here turns it
+        # into a runtime assertion the exporter can handle.
+        self.max_seq_len = (2**31 - 1) // ((input_dim - 1) * self.dims[-1])
 
     def make_filter(self, in_channels:int, out_channels:int):
         return nn.Sequential(
@@ -34,6 +41,7 @@ class ESPERNetClassifier(nn.Module):
     def forward(self, x:torch.Tensor):
         assert x.ndim == 3, f"Input must be 3D (batch, time, channels). Got {x.ndim}D instead."
         assert x.shape[2] == self.input_dim, f"Expected input to have {self.input_dim} channels, got {x.shape[2]} instead."
+        assert x.shape[1] <= self.max_seq_len, f"Sequence length {x.shape[1]} exceeds the maximum of {self.max_seq_len} (ONNX export limit)."
 
 
         features = x[..., 1:]

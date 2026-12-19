@@ -24,6 +24,7 @@ class ESPERNetLoss(nn.Module):
       target       : (T, C) or (N, T, C)  shared reconstruction target
       vq_commitment: scalar      commitment loss from the encoder (optional)
       vq_entropy   : scalar      -H(usage) from the encoder (optional)
+      rec_mask     : (N, T) bool  restrict reconstruction loss to these positions (optional)
 
     T (time dimension) is allowed to vary between batches.
     """
@@ -69,12 +70,17 @@ class ESPERNetLoss(nn.Module):
 
     # ---------- individual loss terms ----------
 
-    def _reconstruction(self, recon, target):
+    def _reconstruction(self, recon, target, mask=None):
         # Broadcast target if it is a single (T, C) sample shared across the batch
         if target.dim() == recon.dim() - 1:
             target = target.unsqueeze(0).expand_as(recon)
-        # Mean over batch, time and feature dims
-        return F.mse_loss(recon, target, reduction="mean")
+        if mask is None:
+            # Mean over batch, time and feature dims
+            return F.mse_loss(recon, target, reduction="mean")
+        # MLM stage: only masked positions contribute to the loss.
+        # mask: (N, T) bool; the clamp guards against an empty selection.
+        m = mask.unsqueeze(-1).expand_as(recon).to(recon.dtype)
+        return ((recon - target).pow(2) * m).sum() / m.sum().clamp_min(1.0)
 
     def _kl_voice(self, mu, logvar):
         """
@@ -145,15 +151,17 @@ class ESPERNetLoss(nn.Module):
 
     # ---------- forward ----------
 
-    def forward(self, voice_mean, voice_logvar, phoneme_mean, recon, target, vq_commitment=None, vq_entropy=None):
+    def forward(self, voice_mean, voice_logvar, phoneme_mean, recon, target, vq_commitment=None, vq_entropy=None, rec_mask=None):
         """
         voice_mean, voice_logvar: (N, D_v)
         phoneme_mean: (N, T, D_p)
         recon: (N, T, C)
         target: (T, C) or (N, T, C)
         vq_commitment, vq_entropy: scalar tensors from the encoder (optional)
+        rec_mask: (N, T) bool - if given, only these positions contribute to the
+          reconstruction loss (BERT-style MLM pre-training)
         """
-        rec = self._reconstruction(recon, target)
+        rec = self._reconstruction(recon, target, rec_mask)
         kl = self._kl_voice(voice_mean, voice_logvar)
         inv = self._invariance(phoneme_mean)
 
