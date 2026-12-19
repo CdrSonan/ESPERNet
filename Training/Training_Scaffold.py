@@ -36,28 +36,52 @@ class ESPERNetTrainingScaffold:
         """
         Encode a batch of same-speaker samples into a single distributional voice code
         (mean, spread) of shape (2 * voice_dim,). Used for enrollment / inference.
+        Deterministic (no sampling) and uses all batch items.
         """
         _, _, enc_stats = self.encoder(batch, return_stats=True)
-        voice_means = enc_stats["voice_mean"]
-        mean = voice_means.mean(dim=0)
-        spread = voice_means.std(dim=0, unbiased=False)
-        return torch.cat([mean, spread], dim=-1)
+        voice_mean = enc_stats["voice_mean"]
+        return self._aggregate_voice_code(
+            voice_mean, enc_stats["voice_logvar"], k=voice_mean.shape[0], sample=False
+        )
 
-    def _aggregate_voice_code(self, voice_mean: torch.Tensor, k: int | None) -> torch.Tensor:
+    def _aggregate_voice_code(self, voice_mean: torch.Tensor, voice_logvar: torch.Tensor,
+                              k: int | None = None, sample: bool = True) -> torch.Tensor:
         """
-        Aggregate per-sample voice means into a distributional voice code (mean, spread).
-        The batch holds augmentations of a single underlying sample, so any subset of it
-        is a K-sample estimate of the same voice. k=None draws K uniformly from 1..N,
-        which trains the decoder to degrade gracefully on small enrollment sets.
+        Fuse per-item Gaussian voice estimates (mu_i, sigma_i) into one distributional
+        voice code (mean, spread) of shape (2 * voice_dim,).
+
+        Aggregation is precision-weighted (w_i = 1/sigma_i^2): the fused mean is
+        sum(w_i * z_i) / sum(w_i) with variance 1 / sum(w_i), so more enrollment
+        samples or more confident samples lower the spread the decoder sees, and
+        K=1 yields spread = sigma_1 instead of a degenerate 0.
+
+        With sample=True (training) each z_i is a reparameterized draw
+        mu_i + sigma_i * eps, which couples the predicted variance into the
+        reconstruction loss so it can learn input-dependent uncertainty.
+        With sample=False (enrollment / inference) the means are used directly.
+        k=None draws K uniformly from 1..N (random enrollment size during training);
+        pass k=N to use all items.
         """
         n = voice_mean.shape[0]
         if k is None:
             k = int(torch.randint(1, n + 1, (1,)).item())
         k = max(1, min(k, n))
-        idx = torch.randperm(n, device=voice_mean.device)[:k]
-        means = voice_mean[idx]
-        mean = means.mean(dim=0)
-        spread = means.std(dim=0, unbiased=False)
+        if k < n:
+            idx = torch.randperm(n, device=voice_mean.device)[:k]
+        else:
+            # all items, in fixed order: keeps enrollment bit-deterministic
+            idx = torch.arange(n, device=voice_mean.device)
+        mu = voice_mean[idx]
+        # clamp guards exp() against overflow/underflow if logvar drifts far from 0
+        logvar = voice_logvar[idx].clamp(-20.0, 20.0)
+        if sample:
+            z = mu + torch.exp(0.5 * logvar) * torch.randn_like(mu)
+        else:
+            z = mu
+        precision = torch.exp(-logvar)
+        w_sum = precision.sum(dim=0)
+        mean = (precision * z).sum(dim=0) / w_sum
+        spread = torch.sqrt(1.0 / w_sum)
         return torch.cat([mean, spread], dim=-1)
 
     def _mask_phonemes(self, phoneme: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
@@ -98,7 +122,9 @@ class ESPERNetTrainingScaffold:
         _, phoneme, enc_stats = self.encoder(batch, return_stats=True)
 
         if voice_code is None:
-            voice_code = self._aggregate_voice_code(enc_stats["voice_mean"], voice_k)
+            voice_code = self._aggregate_voice_code(
+                enc_stats["voice_mean"], enc_stats["voice_logvar"], voice_k
+            )
         voice_input = voice_code.unsqueeze(0).expand(batch_size, -1)
 
         rec_mask = None

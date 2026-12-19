@@ -104,9 +104,10 @@ class ESPERNetEncoder(nn.Module):
 
         voice_std = F.softplus(voice_scale_raw) + 1e-6
         voice_logvar = 2.0 * torch.log(voice_std)
-        voice_code = torch.cat([voice_mean, voice_logvar], dim=1)
-        # VAE sampling is deliberately not done inside the model; if it is ever
-        # needed it belongs outside the model definition (e.g. in the scaffold).
+        # The returned code is (mean, std): the same (mean, spread) shape the decoder
+        # expects, so a single item wired straight through equals the K=1 aggregate.
+        # Sampling happens outside the model (in the training scaffold).
+        voice_code = torch.cat([voice_mean, voice_std], dim=1)
         if return_stats:
             return voice_code, phoneme, {
                 "voice_mean": voice_mean,
