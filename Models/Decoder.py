@@ -24,7 +24,7 @@ class ESPERNetDecoder(nn.Module):
         self.pre_projector = nn.Linear(phoneme_dim + pos_embed_dim, model_dim)
         self.voice_projector = nn.Linear(self.voice_code_dim, model_dim)
         self.main_decoder = nn.TransformerEncoder(nn.TransformerEncoderLayer(model_dim, 8, batch_first=True), num_layers=4)
-        self.post_projector = nn.Linear(model_dim, output_dim - 1)
+        self.post_projector = nn.Linear(model_dim, output_dim)
 
     def forward(self, voice_code: torch.Tensor, phoneme: torch.Tensor):
         assert voice_code.ndim == 2, f"Voice code must be 2D (batch, channels). Got {voice_code.ndim}D instead."
@@ -50,7 +50,6 @@ class ESPERNetDecoder(nn.Module):
         #features = self.main_decoder(features, mask=causal_mask)
         features = self.main_decoder(features)
         output = self.post_projector(features[:, :-1, :])
-        output = torch.cat([torch.zeros_like(output[:, :, 0, None]), output], dim=2)
         return output, features[:, -1, :]
 
 if __name__ == "__main__":
