@@ -36,9 +36,9 @@ class ESPERNetEncoder(nn.Module):
         self.mask_token = nn.Parameter(torch.randn(1, 1, phoneme_dim) * 0.02)
         self.pre_projector = nn.Linear(input_dim + pitch_embed_dim + pos_embed_dim - 1, model_dim)
         self.main_encoder = nn.TransformerEncoder(nn.TransformerEncoderLayer(model_dim, 8, batch_first=True), num_layers=2)
-        self.post_projector_voice = nn.Linear(model_dim, voice_dim * 2) # Multiplier 2 due to VAE prediction (mean + variance)
-        # Phoneme path outputs a mean only: it is vector-quantized (straight-through),
-        # so no Gaussian KL is applied to it.
+        self.post_projector_voice = nn.Linear(model_dim, voice_dim)
+        # Both paths emit one deterministic code; the phoneme path is then
+        # vector-quantized with a straight-through estimator.
         self.post_projector_phoneme = nn.Linear(model_dim, phoneme_dim)
 
         self.codebook = nn.Embedding(codebook_size, phoneme_dim)
@@ -90,16 +90,15 @@ class ESPERNetEncoder(nn.Module):
         phoneme_features = features[:, :-1, :]
 
         # project to the output sizes
-        voice_features = self.post_projector_voice(voice_features)
+        voice = self.post_projector_voice(voice_features)
         phoneme_mean = self.post_projector_phoneme(phoneme_features)
-        voice_mean, voice_scale_raw = voice_features.chunk(2, dim=-1)
 
         # Remove the time-constant channel from the phoneme path. Anything that is constant
         # over the whole utterance (speaker identity, style) cannot survive this centering and
         # is therefore forced into the voice path, by construction rather than by loss tuning.
         phoneme_mean = phoneme_mean - phoneme_mean.mean(dim=1, keepdim=True)
 
-        # vector quantization with straight-through estimator (no KL on this path)
+        # vector quantization with straight-through estimator
         phoneme_flat = phoneme_mean.reshape(-1, self.phoneme_dim)
         distances = (phoneme_flat.unsqueeze(1) - self.codebook.weight.unsqueeze(0)).pow(2).sum(dim=2)
         indices = distances.argmin(dim=1)
@@ -146,23 +145,15 @@ class ESPERNetEncoder(nn.Module):
                 usage = self.ema_usage
             vq_entropy = (usage * torch.log(usage.clamp_min(1e-8))).sum()
 
-        voice_std = F.softplus(voice_scale_raw) + 1e-6
-        voice_logvar = 2.0 * torch.log(voice_std)
-        # The returned code is (mean, std): the same (mean, spread) shape the decoder
-        # expects, so a single item wired straight through equals the K=1 aggregate.
-        # Sampling happens outside the model (in the training scaffold).
-        voice_code = torch.cat([voice_mean, voice_std], dim=1)
         if return_stats:
-            return voice_code, phoneme, {
-                "voice_mean": voice_mean,
-                "voice_logvar": voice_logvar,
+            return voice, phoneme, {
                 "phoneme_mean": phoneme_mean,
                 "vq_commitment": vq_commitment,
                 "vq_codebook": vq_codebook,
                 "vq_entropy": vq_entropy,
                 "ema_usage": self.ema_usage,
             }
-        return voice_code, phoneme
+        return voice, phoneme
 
     @torch.no_grad()
     def reseed_dead_codes(self, x: torch.Tensor, min_count: int = 0) -> int:

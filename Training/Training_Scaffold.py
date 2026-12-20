@@ -39,60 +39,6 @@ class ESPERNetTrainingScaffold:
         """Clip one module's gradient norm; returns the pre-clip total norm for logging."""
         return float(torch.nn.utils.clip_grad_norm_(module.parameters(), self.max_grad_norm))
 
-    @torch.no_grad()
-    def encode_voice_code(self, batch: torch.Tensor) -> torch.Tensor:
-        """
-        Encode a batch of same-speaker samples into a single distributional voice code
-        (mean, spread) of shape (2 * voice_dim,). Used for enrollment / inference.
-        Deterministic (no sampling) and uses all batch items.
-        """
-        _, _, enc_stats = self.encoder(batch, return_stats=True)
-        voice_mean = enc_stats["voice_mean"]
-        return self._aggregate_voice_code(
-            voice_mean, enc_stats["voice_logvar"], k=voice_mean.shape[0], sample=False
-        )
-
-    def _aggregate_voice_code(self, voice_mean: torch.Tensor, voice_logvar: torch.Tensor,
-                              k: int | None = None, sample: bool = True) -> torch.Tensor:
-        """
-        Fuse per-item Gaussian voice estimates (mu_i, sigma_i) into one distributional
-        voice code (mean, spread) of shape (2 * voice_dim,).
-
-        Aggregation is precision-weighted (w_i = 1/sigma_i^2): the fused mean is
-        sum(w_i * z_i) / sum(w_i) with variance 1 / sum(w_i), so more enrollment
-        samples or more confident samples lower the spread the decoder sees, and
-        K=1 yields spread = sigma_1 instead of a degenerate 0.
-
-        With sample=True (training) each z_i is a reparameterized draw
-        mu_i + sigma_i * eps, so the fused mean carries the fused spread as noise
-        into the decoder and the reconstruction loss penalizes a large sigma. That
-        does not by itself make sigma track how reliable the input is.
-        With sample=False (enrollment / inference) the means are used directly.
-        k=None draws K uniformly from 1..N (random enrollment size during training);
-        pass k=N to use all items.
-        """
-        n = voice_mean.shape[0]
-        if k is None:
-            k = int(torch.randint(1, n + 1, (1,)).item())
-        k = max(1, min(k, n))
-        if k < n:
-            idx = torch.randperm(n, device=voice_mean.device)[:k]
-        else:
-            # all items, in fixed order: keeps enrollment bit-deterministic
-            idx = torch.arange(n, device=voice_mean.device)
-        mu = voice_mean[idx]
-        # clamp guards exp() against overflow/underflow if logvar drifts far from 0
-        logvar = voice_logvar[idx].clamp(-20.0, 20.0)
-        if sample:
-            z = mu + torch.exp(0.5 * logvar) * torch.randn_like(mu)
-        else:
-            z = mu
-        precision = torch.exp(-logvar)
-        w_sum = precision.sum(dim=0)
-        mean = (precision * z).sum(dim=0) / w_sum
-        spread = torch.sqrt(1.0 / w_sum)
-        return torch.cat([mean, spread], dim=-1)
-
     def _mask_phonemes(self, phoneme: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
         """
         BERT-style masking: mask_phoneme_prob of all phoneme tokens are replaced
@@ -127,23 +73,15 @@ class ESPERNetTrainingScaffold:
         stage: no masking, the entire sequence contributes to the loss, and the
         adversarial loss term is enabled.
         """
-        batch_size = batch.shape[0]
-        _, phoneme, enc_stats = self.encoder(batch, return_stats=True)
-
-        voice_code = self._aggregate_voice_code(
-            enc_stats["voice_mean"], enc_stats["voice_logvar"]
-        )
-        voice_input = voice_code.unsqueeze(0).expand(batch_size, -1)
+        voice, phoneme, enc_stats = self.encoder(batch, return_stats=True)
 
         rec_mask = None
         if mlm:
             phoneme, rec_mask = self._mask_phonemes(phoneme)
 
-        decoded, _ = self.decoder(voice_input, phoneme)
+        decoded, _ = self.decoder(voice, phoneme)
 
-        vae_loss_total, stats = self.loss(
-            enc_stats["voice_mean"],
-            enc_stats["voice_logvar"],
+        loss_total, stats = self.loss(
             enc_stats["phoneme_mean"],
             decoded,
             batch,
@@ -159,7 +97,7 @@ class ESPERNetTrainingScaffold:
 
         if mlm:
             # MLM pre-training stage: no adversarial loss, classifier untouched
-            vae_loss_total.backward()
+            loss_total.backward()
             stats["gn_enc"] = self._clip_grads(self.encoder)
             stats["gn_dec"] = self._clip_grads(self.decoder)
             self.encoder_optimizer.step()
@@ -171,7 +109,7 @@ class ESPERNetTrainingScaffold:
         score_generator = self.classifier(decoded)
         gan_loss_decoder = torch.square(score_generator).mean()
 
-        (vae_loss_total + self.gan_weight * gan_loss_decoder).backward()
+        (loss_total + self.gan_weight * gan_loss_decoder).backward()
 
         stats["gn_enc"] = self._clip_grads(self.encoder)
         stats["gn_dec"] = self._clip_grads(self.decoder)

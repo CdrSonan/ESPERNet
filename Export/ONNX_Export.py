@@ -21,7 +21,7 @@ classifier_path = Path("../Weights/ESPERNetClassifier-30000.onnx")
 # dynamic dimension whose example value is 0 or 1, which would pin the exported
 # models to batch size 1. The exported graphs accept any batch size at runtime.
 encoder_input = (torch.randn(2, 1024, 106),)
-decoder_input = (torch.randn(2, 128), torch.randn(2, 1024, 3))
+decoder_input = (torch.randn(2, 64), torch.randn(2, 1024, 3))
 classifier_input = (torch.randn(2, 1024, 106),)
 
 batch_size = torch.export.Dim("batch_size")

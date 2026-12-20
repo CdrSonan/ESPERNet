@@ -56,10 +56,9 @@ log(f"lrs: encoder={encoder_optimizer.defaults['lr']} decoder={decoder_optimizer
     f"classifier={classifier_optimizer.defaults['lr']} | grad_clip={scaffold.max_grad_norm} "
     f"mask_prob={scaffold.mask_phoneme_prob} gan_weight={scaffold.gan_weight} "
     f"reseed_every={reseed_every}")
-log(f"loss weights: rec={loss_module.lambda_rec} inv={loss_module.lambda_inv} kl={loss_module.lambda_kl} "
+log(f"loss weights: rec={loss_module.lambda_rec} inv={loss_module.lambda_inv} "
     f"cov={loss_module.lambda_cov} vq_commit={loss_module.lambda_vq_commit} "
-    f"vq_codebook={loss_module.lambda_vq_codebook} vq_entropy={loss_module.lambda_vq_entropy} "
-    f"free_bits={loss_module.free_bits}")
+    f"vq_codebook={loss_module.lambda_vq_codebook} vq_entropy={loss_module.lambda_vq_entropy}")
 
 def save_checkpoint(counter):
     torch.save(encoder.state_dict(), f"./ESPERNetEncoder-{counter}.pth")
@@ -93,10 +92,10 @@ encoder.usage_counts.zero_()  # discard counts accumulated during calibration
 encoder.ema_usage.fill_(1.0 / encoder.codebook_size)  # calibration ran against the random pre-k-means codebook
 log(f"codebook initialized:\n{kmeans.cluster_centers_}")
 
-# Phase 2: two-stage training. The phoneme path is pure VQ (no KL to anneal) and the
-# voice path carries the only KL. The scaffold draws a random enrollment size K per
-# step for the distributional voice code. The dataset is an infinite stream, so each
-# stage is bounded by an explicit step count:
+# Phase 2: two-stage training. Both latent paths are deterministic - the phoneme path is
+# vector-quantized and the voice path is a plain per-item autoencoder code - so there is
+# no KL to anneal. The dataset is an infinite stream, so each stage is bounded by an
+# explicit step count:
 # - Stage 1 "MLM pre-training": BERT-style masking on, reconstruction loss only on
 #   masked positions, adversarial loss disabled.
 # - Stage 2 "main training": masking off, the entire sequence contributes to the

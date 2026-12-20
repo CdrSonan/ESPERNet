@@ -5,20 +5,16 @@ import torch.nn.functional as F
 
 class ESPERNetLoss(nn.Module):
     """
-    Loss for the split-latent ESPERNet VAE.
+    Loss for ESPERNet: reconstruction plus the vector-quantization terms.
 
-    Two latent paths, two different regularizers:
-      - voice path (N, D_v): Gaussian VAE. This is the ONLY path with a KL term
-        (per-dimension, with optional free bits), regularizing it toward N(0, I).
-      - phoneme path (N, T, D_p): pure vector quantization, no KL. Shaped instead by
-        VICReg-style terms on the pre-quantization means: within-batch invariance
-        (the batch holds augmentations of one sample) and covariance decorrelation.
-        The VQ commitment, codebook, and usage-entropy losses from the encoder are
-        added on top.
+    Both latent paths are deterministic - the voice code is a per-item code and the
+    phoneme path is vector-quantized - so no KL term is applied anywhere.
+    The phoneme path is shaped by VICReg-style terms on the pre-quantization means:
+    within-batch invariance (the batch holds augmentations of one sample) and
+    covariance decorrelation. The VQ commitment, codebook, and usage-entropy losses
+    from the encoder are added on top.
 
     Expected inputs per forward call:
-      voice_mean   : (N, D_v)    encoder voice means
-      voice_logvar : (N, D_v)    encoder voice log-variances
       phoneme_mean : (N, T, D_p)  encoder phoneme means (pre-quantization, time-centered)
       recon        : (N, T, C)   decoder outputs
       target       : (T, C) or (N, T, C)  shared reconstruction target
@@ -35,24 +31,20 @@ class ESPERNetLoss(nn.Module):
             phoneme_dim: int,
             lambda_rec: float = 1.0,
             lambda_inv: float = 1.0,
-            lambda_kl:  float = 1e-3,
             lambda_cov: float = 0.04,
             lambda_vq_commit: float = 1.0,
             lambda_vq_codebook: float = 1.0,
             lambda_vq_entropy: float = 0.1,
-            free_bits: float = 0.0,    # per-dimension KL allowance before the KL bites
             stop_grad_on_mean: bool = True,
     ):
         super().__init__()
         self.phoneme_dim = phoneme_dim
         self.lambda_rec = lambda_rec
         self.lambda_inv = lambda_inv
-        self.lambda_kl  = lambda_kl
         self.lambda_cov = lambda_cov
         self.lambda_vq_commit = lambda_vq_commit
         self.lambda_vq_codebook = lambda_vq_codebook
         self.lambda_vq_entropy = lambda_vq_entropy
-        self.free_bits = free_bits
         self.stop_grad_on_mean = stop_grad_on_mean
 
     # ---------- individual loss terms ----------
@@ -68,18 +60,6 @@ class ESPERNetLoss(nn.Module):
         # mask: (N, T) bool; the clamp guards against an empty selection.
         m = mask.unsqueeze(-1).expand_as(recon).to(recon.dtype)
         return ((recon - target).pow(2) * m).sum() / m.sum().clamp_min(1.0)
-
-    def _kl_voice(self, mu, logvar):
-        """
-        Per-dimension KL divergence KL( N(mu_i, var_i) || N(0, I) ) on the voice path,
-        with free bits: dimensions are only penalized above `free_bits` nats.
-        mu, logvar: (N, D_v)
-        """
-        var = logvar.exp()
-        kl = 0.5 * (var + mu.pow(2) - 1.0 - logvar)
-        kl = F.relu(kl - self.free_bits)
-        # sum over D, mean over N
-        return kl.sum(dim=1).mean()
 
     def _invariance(self, mu):
         """
@@ -108,9 +88,8 @@ class ESPERNetLoss(nn.Module):
 
     # ---------- forward ----------
 
-    def forward(self, voice_mean, voice_logvar, phoneme_mean, recon, target, vq_commitment=None, vq_codebook=None, vq_entropy=None, rec_mask=None):
+    def forward(self, phoneme_mean, recon, target, vq_commitment=None, vq_codebook=None, vq_entropy=None, rec_mask=None):
         """
-        voice_mean, voice_logvar: (N, D_v)
         phoneme_mean: (N, T, D_p)
         recon: (N, T, C)
         target: (T, C) or (N, T, C)
@@ -119,7 +98,6 @@ class ESPERNetLoss(nn.Module):
           reconstruction loss (BERT-style MLM pre-training)
         """
         rec = self._reconstruction(recon, target, rec_mask)
-        kl = self._kl_voice(voice_mean, voice_logvar)
         inv = self._invariance(phoneme_mean)
 
         cov = self._covariance_term(phoneme_mean)
@@ -127,13 +105,11 @@ class ESPERNetLoss(nn.Module):
         total = (
                 self.lambda_rec * rec
                 + self.lambda_inv * inv
-                + self.lambda_kl * kl
                 + self.lambda_cov * cov
         )
         stats = {
             "rec": rec.detach().item(),
             "inv": inv.detach().item(),
-            "kl": kl.detach().item(),
             "cov": cov.detach().item(),
         }
 
