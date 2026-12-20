@@ -64,8 +64,9 @@ class ESPERNetTrainingScaffold:
         K=1 yields spread = sigma_1 instead of a degenerate 0.
 
         With sample=True (training) each z_i is a reparameterized draw
-        mu_i + sigma_i * eps, which couples the predicted variance into the
-        reconstruction loss so it can learn input-dependent uncertainty.
+        mu_i + sigma_i * eps, so the fused mean carries the fused spread as noise
+        into the decoder and the reconstruction loss penalizes a large sigma. That
+        does not by itself make sigma track how reliable the input is.
         With sample=False (enrollment / inference) the means are used directly.
         k=None draws K uniformly from 1..N (random enrollment size during training);
         pass k=N to use all items.
@@ -118,7 +119,7 @@ class ESPERNetTrainingScaffold:
         masked = torch.where(use_random.unsqueeze(-1), random_tokens, masked)
         return masked, selected
 
-    def train_step(self, batch: torch.Tensor, voice_k: int | None = None, voice_code: torch.Tensor | None = None, mlm: bool = False):
+    def train_step(self, batch: torch.Tensor, mlm: bool = False):
         """
         mlm=True runs the BERT-style MLM pre-training stage: phoneme masking is
         enabled, only masked positions contribute to the reconstruction loss,
@@ -129,10 +130,9 @@ class ESPERNetTrainingScaffold:
         batch_size = batch.shape[0]
         _, phoneme, enc_stats = self.encoder(batch, return_stats=True)
 
-        if voice_code is None:
-            voice_code = self._aggregate_voice_code(
-                enc_stats["voice_mean"], enc_stats["voice_logvar"], voice_k
-            )
+        voice_code = self._aggregate_voice_code(
+            enc_stats["voice_mean"], enc_stats["voice_logvar"]
+        )
         voice_input = voice_code.unsqueeze(0).expand(batch_size, -1)
 
         rec_mask = None
@@ -203,7 +203,7 @@ if __name__ == "__main__":
     encoder_optimizer = torch.optim.Adam(encoder.parameters())
     decoder_optimizer = torch.optim.Adam(decoder.parameters())
     classifier_optimizer = torch.optim.Adam(classifier.parameters())
-    loss_module = ESPERNetLoss(phoneme_dim=encoder.phoneme_dim, voice_dim=encoder.voice_dim)
+    loss_module = ESPERNetLoss(phoneme_dim=encoder.phoneme_dim)
     scaffold = ESPERNetTrainingScaffold(encoder, decoder, classifier, encoder_optimizer, decoder_optimizer, classifier_optimizer, loss_module)
     batch = torch.randn(4, 256, 106)
     print("MLM stage:", scaffold.train_step(batch, mlm=True))

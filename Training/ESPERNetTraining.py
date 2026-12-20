@@ -34,7 +34,7 @@ classifier = ESPERNetClassifier().to(device)
 encoder_optimizer = torch.optim.NAdam(encoder.parameters(), lr=1e-4)
 decoder_optimizer = torch.optim.NAdam(decoder.parameters(), lr=1e-4)
 classifier_optimizer = torch.optim.NAdam(classifier.parameters(), lr=1e-5)
-loss_module = ESPERNetLoss(phoneme_dim=encoder.phoneme_dim, voice_dim=encoder.voice_dim)
+loss_module = ESPERNetLoss(phoneme_dim=encoder.phoneme_dim)
 scaffold = ESPERNetTrainingScaffold(encoder,
                                     decoder,
                                     classifier,

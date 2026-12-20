@@ -64,7 +64,7 @@ def main() -> None:
             torch.optim.Adam(encoder.parameters()),
             torch.optim.Adam(decoder.parameters()),
             torch.optim.Adam(classifier.parameters()),
-            ESPERNetLoss(phoneme_dim=encoder.phoneme_dim, voice_dim=encoder.voice_dim),
+            ESPERNetLoss(phoneme_dim=encoder.phoneme_dim),
         )
         stats_mlm = scaffold.train_step(batch, mlm=True)
         stats_main = scaffold.train_step(batch)

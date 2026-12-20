@@ -33,7 +33,6 @@ class ESPERNetLoss(nn.Module):
     def __init__(
             self,
             phoneme_dim: int,
-            voice_dim: int,
             lambda_rec: float = 1.0,
             lambda_inv: float = 1.0,
             lambda_kl:  float = 1e-3,
@@ -46,7 +45,6 @@ class ESPERNetLoss(nn.Module):
     ):
         super().__init__()
         self.phoneme_dim = phoneme_dim
-        self.voice_dim = voice_dim
         self.lambda_rec = lambda_rec
         self.lambda_inv = lambda_inv
         self.lambda_kl  = lambda_kl
